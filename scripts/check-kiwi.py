@@ -172,6 +172,65 @@ def check_release_consistency(path: Path, root, errs: list) -> None:
             )
 
 
+def check_global_preferences_deps(path: Path, root, errs: list) -> None:
+    """全局 preferences 里写的每一项，它需要的包必须在【每个】profile 里。
+
+    ★ 这条是真实踩出来的（2026-12-03 第三次构建，run 47042087672）：
+
+        KiwiCommandError: chroot: stderr: Failed to open timezone file
+        '/usr/share/zoneinfo/Asia/Shanghai': No such file or directory
+
+      因为 <timezone>Asia/Shanghai</timezone> 写在全局 preferences 里
+      —— 它对【每个 profile】都生效 —— 而 tzdata 只在 Server 段列了。
+      Generic 构建于是在设时区那一步炸，而静态检查什么都没说。
+
+    判据：全局 preferences 是「所有 profile 共享的意图」，
+          支撑它的包就必须在 Core 段（Core 是所有 profile 的根）。
+    """
+    # 全局 preferences = 没有 profiles 也没有 arch 属性的那个
+    global_pref = None
+    for pref in root.findall("./preferences"):
+        if pref.get("profiles") is None and pref.get("arch") is None:
+            global_pref = pref
+            break
+    if global_pref is None:
+        return
+
+    # 每项全局设置 → 它需要的包
+    requires = {
+        "timezone": ("tzdata", "时区文件 /usr/share/zoneinfo/<tz>"),
+        "keytable": ("kbd", "键盘映射 /usr/lib/kbd/keymaps"),
+        "locale": ("glibc-langpack-en", "locale 数据"),
+    }
+
+    # Core 段（或任何 【覆盖所有 profile 的】 段）里有什么
+    core_pkgs, core_ign = set(), set()
+    for sec in root.findall('.//packages'):
+        profs = sec.get("profiles") or ""
+        if "Core" in profs.split(","):
+            core_pkgs |= {p.get("name") for p in sec.findall("package")}
+            core_ign |= {i.get("name") for i in sec.findall("ignore")}
+    # bootstrap 段没有 profiles 属性，它是全风味共享的
+    for sec in root.findall('.//packages[@type="bootstrap"]'):
+        core_pkgs |= {p.get("name") for p in sec.findall("package")}
+        core_ign |= {i.get("name") for i in sec.findall("ignore")}
+
+    for setting, (pkg, why) in requires.items():
+        if global_pref.find(setting) is None:
+            continue
+        # locale 的支撑包是 language pack，允许用 glibc-langpack-* 通配
+        if setting == "locale":
+            if any(p.startswith("glibc-langpack-") or p == "glibc-all-langpacks"
+                   for p in core_pkgs):
+                continue
+        elif pkg in core_pkgs:
+            continue
+        errs.append(
+            f"{path}: 全局 <{setting}> 需要 {pkg}（{why}），"
+            f"但它不在 Core/bootstrap 段 —— 每个 profile 都会在设 {setting} 时失败"
+        )
+
+
 def check_overlay(path: Path, errs: list) -> None:
     """overlay 树与描述文件的关系。
 
@@ -293,6 +352,7 @@ def check(path: Path, online: bool = False) -> int:
 
     check_structure(path, root, errs)
     check_profile_refs(path, root, errs)
+    check_global_preferences_deps(path, root, errs)
     check_release_consistency(path, root, errs)
     check_overlay(path, errs)
 

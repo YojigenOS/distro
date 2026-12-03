@@ -351,6 +351,23 @@
     <package name="xz"/>
     <package name="zstd"/>
 
+    <!--
+      ── 时区 ──────────────────────────────────────────────────
+      ★ 必须在 Core 里，不能等 Server。
+
+      实测（2026-12-03 第三次构建，run 47042087672）：
+        KiwiCommandError: chroot: stderr: Failed to open timezone file
+        '/usr/share/zoneinfo/Asia/Shanghai': No such file or directory
+
+      因为 <timezone>Asia/Shanghai</timezone> 写在【全局 preferences】里
+      —— 它对每个 profile 都生效，所以每个 profile 都要有 tzdata。
+      而我只在 Server 段列了它，于是 Generic 构建在设时区那一步炸。
+
+      判据：凡是全局 preferences 里写的东西，它需要的包就必须在
+            Core 段（或者至少在每个 profile 的闭包里）。
+    -->
+    <package name="tzdata"/>
+
     <!-- ── 包管理器的底层 ────────────────────────────────────── -->
     <package name="rpm"/>
     <package name="shadow-utils"/>
@@ -578,9 +595,6 @@
 
     <!-- ── 真装一个包要用的工具 ───────────────────────────────── -->
     <package name="dnf5-plugins"/>
-
-    <!-- ── 默认要用的时区和时间 ───────────────────────────────── -->
-    <package name="tzdata"/>
 
     <!-- ── 运维四件套 ────────────────────────────────────────── -->
     <!--

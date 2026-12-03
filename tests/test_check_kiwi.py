@@ -90,6 +90,40 @@ class Test检查器(unittest.TestCase):
         )
         self.assertTrue(any("Ghost" in e for e in self._run(bad)))
 
+    def test_全局_timezone_缺_tzdata_被抓住(self):
+        """2026-12-03 第三次构建真的炸在这里（run 47042087672）。"""
+        bad = MINIMAL.replace(
+            '<locale>en_US</locale>',
+            '<locale>en_US</locale><timezone>Asia/Shanghai</timezone>',
+        )
+        errs = []
+        root = ET.fromstring(bad)
+        ck.check_global_preferences_deps(Path("/x.kiwi"), root, errs)
+        self.assertTrue(any("tzdata" in e for e in errs),
+                        f"应当报 tzdata 缺失，实际：{errs}")
+
+    def test_全局_timezone_有_tzdata_就通过(self):
+        good = MINIMAL.replace(
+            '<locale>en_US</locale>',
+            '<locale>en_US</locale><timezone>Asia/Shanghai</timezone>',
+        ).replace(
+            '<packages type="bootstrap"><package name="filesystem"/></packages>',
+            '<packages type="bootstrap"><package name="filesystem"/>'
+            '<package name="tzdata"/><package name="glibc-langpack-en"/></packages>',
+        )
+        errs = []
+        ck.check_global_preferences_deps(Path("/x.kiwi"), ET.fromstring(good), errs)
+        self.assertEqual(errs, [])
+
+    def test_全局_keytable_缺_kbd_被抓住(self):
+        bad = MINIMAL.replace(
+            '<locale>en_US</locale>',
+            '<locale>en_US</locale><keytable>us</keytable>',
+        )
+        errs = []
+        ck.check_global_preferences_deps(Path("/x.kiwi"), ET.fromstring(bad), errs)
+        self.assertTrue(any("kbd" in e for e in errs), f"实际：{errs}")
+
     def test_两个_kiwi_文件被抓住(self):
         d = Path(tempfile.mkdtemp())
         (d / "config.sh").write_text("", encoding="utf-8")
