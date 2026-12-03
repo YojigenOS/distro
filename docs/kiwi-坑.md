@@ -266,3 +266,135 @@ $ rpm --eval '%{fedora} %{dist}'
 
 ⚠️ `generic-release` 和 `fedora-release-*` **冲突**，dnf 会自动替换。
 要确认最终镜像里没有残留。
+
+---
+
+## 十二、`<ignore>` 只在它所在的那一次事务里生效
+
+2026-12-03 踩了两次，是同一个坑的两半。
+
+**第一半**：`fedora-repos` 需要 `system-release(45)`，求解器有两个候选
+——Fedora 自己的 `fedora-release-identity-basic` 和我们装的
+`generic-release`。它先选了前者，然后 `generic-release` 一进事务就撞：
+
+```
+Problem: installed package fedora-release-identity-basic-45-14.noarch
+         conflicts with fedora-release-identity provided by
+         generic-release-45-0.4.noarch from fedora
+```
+
+在 image 段加 `<ignore name="fedora-release-*"/>` 之后，日志里能看到
+`--> package excluded: fedora-release-*`，看起来修好了。
+
+**第二半**：下一次构建仍然同一个冲突，只是包名换成了
+`fedora-release-common`。因为 **`<ignore>` 只影响那一次事务**，而
+`fedora-release` 那一族是 **bootstrap 阶段**就被拖进来的：
+
+```bash
+$ dnf5 --installroot=/tmp/bs install filesystem dnf5
+$ chroot /tmp/bs rpm -qa | grep release
+fedora-release-identity-basic-45-14.noarch
+fedora-release-common-45-14.noarch
+fedora-release-45-14.noarch
+```
+
+**kiwi 会往 bootstrap 里自动追加 `dnf5`**（它要在 chroot 里装包），
+而 dnf5 的依赖链带进了 Fedora 的身份包。
+
+修法：**bootstrap 段也要 ignore，并且显式装 `generic-release`。**
+
+```xml
+<packages type="bootstrap">
+  <package name="filesystem"/>
+  <ignore name="fedora-release-*"/>
+  <package name="generic-release"/>
+</packages>
+```
+
+⚠️ 这违反了「bootstrap 只放 filesystem」那条常规建议（rpm#3691，
+ReiNAS 的 kiwi-pitfalls 也记了）。但那条建议针对的是**依赖顺序脆弱**
+——加 glibc / bash / coreutils 那种会破坏拓扑排序的包。
+`generic-release` 是纯数据包（几个文件，没有 `%pre`，不依赖别的包），
+加它不动排序。
+
+**判据**：看到 `--> package excluded:` 只说明 ignore 生效了，
+不说明**这一次事务之外**也生效了。冲突出现在哪个阶段，就要在哪个阶段的
+段里 ignore。
+
+---
+
+## 十三、`<timezone>` / `<keytable>` 是全局的，支撑包必须在 Core
+
+2026-12-03 第三次构建：
+
+```
+KiwiCommandError: chroot: stderr: Failed to open timezone file
+'/usr/share/zoneinfo/Asia/Shanghai': No such file or directory
+```
+
+`<timezone>Asia/Shanghai</timezone>` 写在**全局 preferences**（没有
+`profiles` 也没有 `arch` 的那个）里，它对**每个 profile** 都生效。
+而 `tzdata` 只在 Server 段列了 —— 于是 Generic 构建在设时区那一步炸，
+而前面装包、建分区全都正常。
+
+同类：
+
+| 全局设置 | 需要的包 | 不装会怎样 |
+|---|---|---|
+| `<timezone>` | `tzdata` | 上面那个 |
+| `<keytable>` | `kbd` | `systemd-firstboot --keymap` 失败 |
+| `<locale>` | `glibc-langpack-*` | locale 设不上 |
+
+**判据写成了规则**：`scripts/check-kiwi.py` 的
+`check_global_preferences_deps()` 会把全局 preferences 里出现的每一项，
+对照 Core / bootstrap 段的包清单。以后再加全局设置，只需要在那张
+`requires` 表里补一行。
+
+---
+
+## 十四、`archive: false` 时一个 artifact 只能一个文件
+
+2026-12-03 第五次构建，镜像和压缩都成了（`raw.xz: 438M`），败在上传：
+
+```
+error: When 'archive' is set to false, only a single file can be
+       uploaded. Found 2 files to upload.
+```
+
+因为我把 `out/*.raw.xz` 和 `out/*.raw.xz.sha256` 放进了同一个 artifact。
+
+修法二选一：
+
+- 每个 artifact 只放一个文件（校验和另开一个 artifact，打包成 zip 传）
+- 或者去掉 `archive: false`，让它打包成 zip —— 但那样下载端要解压
+
+我们选前者：大文件不打包，小文件（校验和）打包。
+
+⚠️ 顺带一条：`path: out/*.raw` 也不该列 —— 压缩之后它就没了，
+列着只是让 glob 空着。
+
+---
+
+## 十五、`xz` 要 root
+
+2026-12-03 第四次构建：
+
+```
+xz: out/yojigenos.x86_64-0.1.0.raw.xz: Cannot set the file group:
+    Operation not permitted
+```
+
+`raw` 是 root 建的（kiwi 在 chroot 里跑），普通用户读得了，但 `xz` 写
+输出时要 chgrp，非 root 会失败。
+
+**这个坑的形状值得记**：产物其实压完了（artifact 里那个 436 MiB 的
+`.raw.xz` 就是它），只是最后一步 chgrp 失败让退出码变成 2。
+所以「命令失败了」和「什么都没做」是两件事 —— 前者要看的退出码，
+后者要看的产物。
+
+修法：
+
+```bash
+sudo xz -T0 -6 -f "$raw"
+sudo chown "$(id -u):$(id -g)" out/*.raw.xz
+```
