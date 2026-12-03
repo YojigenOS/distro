@@ -1,0 +1,86 @@
+name: 构建镜像
+
+# 用 kiwi 在 Fedora 45 的 chroot 里建镜像。
+#
+# 构建步骤抽在 .github/actions/build-image 里 —— 以后加「锁定重建」
+# workflow 时复用同一份，改构建流程只需改一处。
+#
+# ── 为什么是手动触发，不挂 push ─────────────────────────────────────────
+# 构建要跑 10-20 分钟且吃满 runner（8 GB 镜像 + 每分区一个 loop 设备）。
+# push 触发等于每次改文档都白跑一轮。
+#
+# 这和 test.yml 的分工是一样的：**检查挂 push，动作只手动**。
+# 一次构建是动作，不是检查。
+#
+# ── 为什么文件名是英文、显示名是中文 ───────────────────────────────────
+# 文件名是机器读的（gh run list --workflow 要拿它匹配），显示名给人看。
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "风味"
+        required: true
+        type: choice
+        options: [Generic, Server, Desktop, Core]
+        default: Generic
+      arch:
+        description: "目标架构。aarch64 用 arm64 runner（原生构建，不交叉）"
+        required: true
+        type: choice
+        options: [x86_64, aarch64]
+        default: x86_64
+
+jobs:
+  build:
+    name: 建 ${{ inputs.profile }}（${{ inputs.arch }}）
+    # ★ arm64 runner 只在【公开仓库】可用，私有仓库里直接失败。
+    # ★ 没有 ubuntu-latest-arm 这个标签，必须写具体版本。
+    #   x64 的 ubuntu-latest 已于 2026-11 迁到 26.04，两边对齐。
+    runs-on: ${{ inputs.arch == 'aarch64' && 'ubuntu-26.04-arm' || 'ubuntu-26.04' }}
+    timeout-minutes: 90
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 构建
+        uses: ./.github/actions/build-image
+        with:
+          profile: ${{ inputs.profile }}
+          arch: ${{ inputs.arch }}
+
+      - name: 上传构建日志
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ inputs.profile }}-${{ inputs.arch }}
+          path: |
+            build.log
+            out/kiwi-*.log
+          retention-days: 14
+
+      - name: 上传 raw 镜像
+        # ★ 用 always()：kiwi 可能已经产出镜像但后续清理步骤非零退出，
+        #   此时不该丢掉产物。if-no-files-found 会显式报错（而不是静默空传）。
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: yojigenos-${{ inputs.profile }}-raw-${{ inputs.arch }}
+          path: |
+            out/*.raw
+            out/*.raw.xz
+            out/*.raw.xz.sha256
+          archive: false
+          retention-days: 14
+
+      - name: 上传装机 ISO
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: yojigenos-${{ inputs.profile }}-install-iso-${{ inputs.arch }}
+          path: |
+            out/*.install.iso
+            out/*.install.iso.sha256
+          archive: false
+          retention-days: 14

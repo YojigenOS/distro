@@ -1,0 +1,213 @@
+name: 构建镜像
+description: |
+  在 Fedora 45 的 chroot 里跑 kiwi-ng system build，产出 .raw + .install.iso。
+
+  构建方式照 ReiNAS 的实证做法（他们的 D-006），不是 kiwi 的 boxbuild：
+    Ubuntu runner → podman export fedora:45 → bind /dev /proc /sys /run
+    → chroot 里 dnf install kiwi → kiwi-ng system build
+
+  ── 为什么是 chroot 而不是容器直接跑 ──────────────────────────────────
+  kiwi 建分区那一步必然失败：
+    EXEC: [sgdisk --align-end -n 4:0:0 -c 4:p.lxroot /dev/loop0]
+    EXEC: [partx --add /dev/loop0]
+    ERROR: KiwiMappedDeviceError: Device /dev/loop0p1 does not exist
+  根因：Docker 容器里没有 udev 在跑。内核认出了 loop 分区（sysfs 里有
+  loop0p1），但没有程序去创建 /dev/loop0p1 设备节点。
+
+  chroot 可以，因为 bind 了宿主 /dev，而宿主的 udev 在跑。
+
+  ── 为什么不套 boxbuild 的 VM ──────────────────────────────────────────
+  1. arm64 runner 没有 /dev/kvm（GitHub 的硬限制）
+  2. 多一层 VM 慢一倍（ReiNAS 实测：boxbuild 约 15 分钟，chroot 6-9 分钟）
+  3. box 只有 openSUSE 系可选，aarch64 得用 universal
+
+  前提：调用方已 checkout，且工作目录就是仓库根。
+
+  ⚠️ 元数据字段里不能写表达式（$ 加花括号），GitHub 会报
+     「Unrecognized named-value」并拒绝加载整个 action。
+     要写表达式只在下面的 runs.steps 里写。
+
+inputs:
+  profile:
+    description: "kiwi profile（Core / Generic / Server / Desktop）"
+    required: false
+    default: "Generic"
+  arch:
+    description: "目标架构（x86_64 / aarch64）。空 = 用 runner 自身架构"
+    required: false
+    default: ""
+  output-name:
+    description: "产物名前缀。空 = yojigenos"
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: 检查宿主环境
+      shell: bash
+      env:
+        TARGET_ARCH: ${{ inputs.arch }}
+      run: |
+        echo "runner arch: $(uname -m)"
+        echo "target arch: ${TARGET_ARCH:-（同 runner）}"
+        echo "kernel: $(uname -r)"
+        grep PRETTY_NAME /etc/os-release || true
+        echo "--- kiwi 要的三样 ---"
+        ls /dev/kvm 2>&1 || echo "  无 /dev/kvm（chroot 方案不需要它）"
+        ls /dev/loop* 2>&1 | head -3 || echo "  无 loop 设备"
+        systemctl is-active systemd-udevd || echo "  udev 没在跑 ← 会失败"
+        echo "--- 磁盘 ---"
+        df -h / | tail -1
+        # /tmp 在 Ubuntu 26.04 上默认是 tmpfs，配额约内存的一半。
+        # 8G 的镜像要在里面造，空间不够会在最末尾炸。
+        findmnt -no FSTYPE,SIZE /tmp || true
+
+    - name: 检查 /tmp 是否够用
+      shell: bash
+      run: |
+        set -e
+        avail=$(df -BG --output=avail /tmp 2>/dev/null | tail -1 | tr -dc '0-9')
+        echo "/tmp 可用 ${avail}G"
+        # 镜像本体 8G + kiwi 的中间产物（每分区一个 loop 设备 + squashfs）
+        if [ "${avail:-0}" -lt 25 ]; then
+          echo "::error::/tmp 只有 ${avail}G，不够（需要 25G 以上）"
+          echo "Ubuntu 26.04 上 /tmp 默认是 tmpfs，会被内存大小限制。"
+          echo "解法：TMPDIR 指向根盘，或者把 /tmp 换成根盘上的目录。"
+          exit 1
+        fi
+
+    - name: 准备 Fedora 45 chroot
+      shell: bash
+      run: |
+        set -e
+        sudo mkdir -p /mnt/fedora
+
+        # 只借用 podman 取官方 rootfs。runner 本身就是目标架构，
+        # 不需要 --platform 交叉拉取。
+        CID=$(sudo podman create fedora:45)
+        sudo podman export "$CID" | sudo tar -x -C /mnt/fedora
+        sudo podman rm "$CID"
+
+        # bind 宿主的关键目录：
+        #   dev   让 chroot 能用宿主 udev 创建出来的 /dev/loopNpX  ← 关键
+        #   proc / sys / run  系统信息与运行时
+        for p in dev proc sys run; do
+          sudo mkdir -p "/mnt/fedora/$p"
+          sudo mount --bind "/$p" "/mnt/fedora/$p"
+        done
+        sudo cp /etc/resolv.conf /mnt/fedora/etc/resolv.conf
+
+        # 仓库挂进 chroot 的 /work
+        sudo mkdir -p /mnt/fedora/work
+        sudo mount --bind "$PWD" /mnt/fedora/work
+
+        echo "  chroot 就位: $(sudo chroot /mnt/fedora /bin/bash -c 'cat /etc/fedora-release' 2>/dev/null || echo '?')"
+
+    - name: 在 chroot 里装 kiwi
+      shell: bash
+      run: |
+        sudo chroot /mnt/fedora /bin/bash -c '
+          set -e
+          # kiwi 需要 Fedora 的 rpm 宏（%{_presetdir} 等）、dnf5、以及一堆
+          # Fedora 特有的包。Ubuntu 上这些都没有 —— 硬补等于手工复刻
+          # Fedora 的 rpm 工具链，那是 ReiNAS D-006 记过的坑。
+          #
+          # ★ 不用 boxbuild：它的唯一作用是提供「有 udev 的完整环境」，
+          #   而 chroot 已经提供了（因为 bind 了宿主 /dev）。
+          #
+          # ★ 包名逐个核过 Fedora 45 的索引（2026-12-03）：
+          #     kiwi-cli / kiwi-systemdeps-* / distribution-gpg-keys /
+          #     createrepo_c / python3-zstandard 都在
+          dnf install -y -q \
+            kiwi-cli \
+            kiwi-systemdeps-core \
+            kiwi-systemdeps-filesystems \
+            kiwi-systemdeps-bootloaders \
+            kiwi-systemdeps-disk-images \
+            distribution-gpg-keys \
+            createrepo_c \
+            python3-zstandard
+          echo "kiwi: $(kiwi-ng --version 2>&1 | tail -1)"
+        '
+
+    - name: 静态检查描述文件
+      shell: bash
+      run: |
+        # ⚠️ 先查再建：注释里的连续减号、包名在某个架构上不存在这类错误，
+        #    不提前拦住就要等构建跑到十几分钟后才暴露。
+        sudo chroot /mnt/fedora /bin/bash -c '
+          set -e
+          cd /work
+          dnf install -y -q zstd >/dev/null 2>&1 || true
+          python3 scripts/check-kiwi.py --online kiwi/yojigen.kiwi
+        '
+
+    - name: 构建镜像
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        TARGET_ARCH: ${{ inputs.arch }}
+        OUTPUT_NAME: ${{ inputs.output-name }}
+      run: |
+        set -euo pipefail
+        mkdir -p out
+        sudo chmod 777 out
+
+        # kiwi 的全局选项（--type / --profile / --logfile / --target-arch）
+        # 必须在子命令之前；子命令选项（--description / --target-dir）
+        # 在 "system build" 之后。
+        args=(--type oem --profile "$PROFILE"
+              --logfile "/work/out/kiwi-${PROFILE}.log")
+        [ -n "$TARGET_ARCH" ] && args+=(--target-arch "$TARGET_ARCH")
+
+        sudo chroot /mnt/fedora /bin/bash -c "
+          set -e
+          cd /work
+          kiwi-ng $(printf '%q ' "${args[@]}") system build \
+            --description kiwi \
+            --target-dir out
+        " 2>&1 | tee build.log
+
+    - name: 压缩 raw 并算校验和
+      shell: bash
+      run: |
+        set -euo pipefail
+        raw=$(find out -maxdepth 1 -name '*.raw' -print -quit)
+        if [ -z "$raw" ]; then
+          echo "::error::没有产出 .raw —— 看 out/kiwi-*.log"
+          exit 1
+        fi
+        ls -lh "$raw"
+
+        # ★ 压缩率取决于内容。实测 ReiNAS 的 8 GiB raw（真数据 626 MiB，
+        #   其中 /boot 那 168 MiB 是已经压过的 .ko.xz）只压到 1.27:1 ——
+        #   内核模块是压缩过的，xz 再压不动。所以不要指望很高的压缩比。
+        #
+        # -T0 用所有核心：xz 单线程 8G 要十几分钟，多线程 2-3 分钟。
+        # -6 是默认档，实测和 -9 差不到 1% 但快好几倍。
+        echo "  压缩 $(basename "$raw")"
+        sudo chmod a+r "$raw"
+        xz -T0 -6 -f "$raw"
+
+        cd out
+        for f in *.raw.xz *.install.iso; do
+          [ -e "$f" ] || continue
+          sha256sum "$f" > "$f.sha256"
+          echo "  $(basename "$f"): $(du -h "$f" | cut -f1)"
+        done
+
+    - name: 整理产物
+      if: always()
+      shell: bash
+      run: |
+        sudo chmod -R a+rX out/ 2>/dev/null || true
+        ls -lh out/ 2>/dev/null || echo "(空)"
+
+        # ⚠️ 卸载 chroot 的 bind mount，不然 runner 清理时会报 device busy。
+        #    顺序不能反：先解 /work，再解 dev/proc/sys/run。
+        sudo losetup -D 2>/dev/null || true
+        sudo umount /mnt/fedora/work 2>/dev/null || true
+        for m in dev proc sys run; do
+          sudo umount -R "/mnt/fedora/$m" 2>/dev/null || true
+        done

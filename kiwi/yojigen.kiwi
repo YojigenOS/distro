@@ -1,0 +1,683 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Yojigen OS — KIWI 镜像描述
+
+  基底是 Fedora 45 的官方仓库，交付面由这一份文件定义。
+  为什么换到这条路、它取代了哪几条已定决策，见
+  docs/决策记录/0030-交付面改用-kiwi.md。
+
+  ============================ 一次构建出两个制品 ============================
+    yojigenos-generic.x86_64-<ver>.raw           dd 到磁盘，首启自动撑满
+    yojigenos-generic.x86_64-<ver>.install.iso   装机盘
+
+  ============================ 风味 ============================
+    core       两格共享的用户态骨架（无内核、无引导）
+    generic    ★ 基线：core + 内核 + 全驱动 + 全固件 + 引导 + 存储 + 网络
+    server     generic + 运维工具 + 中文 locale
+    desktop    server + 图形 + 中文输入法
+
+  ★ generic 的定义是「最低限度，但能运行在任何设备上」。
+    代价是体积（实测装好约 650 MiB），换来的是一条验收：
+    **DD 到任意一台 x86_64/aarch64 机器上都能起来**。
+    不装 linux-firmware 那一套的话，很多带独显/无线的机器根本起不来。
+
+  ============================ 为什么是 oem ============================
+  kiwi 的 image 类型里只有 oem 同时支持 installiso 和首启扩盘
+  （dracut-kiwi-oem-repart）。两点都是 DD 安装的刚需。
+
+  ============================ Secure Boot ============================
+  shim-x64 / grub2-efi-x64 / kernel 全部用 Fedora 已签名的原件，
+  所以签名链在 Microsoft 证书下天然有效。
+  ⚠️ 一旦替换内核为自编译版本，这条链就断。
+-->
+<image schemaversion="7.4" name="yojigenos">
+
+  <description type="system">
+    <author>Yojigen OS</author>
+    <contact>https://os.yojigen.cn</contact>
+    <specification>Yojigen OS — 基于 Fedora 的发行版</specification>
+  </description>
+
+  <!--
+    ============================ 风味 ============================
+
+    这里只写「谁依赖谁」，包清单在下面按 profile 分组。
+  -->
+
+  <!--
+    ============================ 全局偏好 ============================
+
+    ⚠️ release-version 必须是 Fedora 的主版本号。它决定 $releasever，
+      而 $releasever 拼进 metalink 的 repo=fedora-$releasever。
+       写错 → 所有 metalink 404，而构建本身照样成功（最难查的一类）。
+
+    ★ 另外这条兜底文件也会由 config.sh 写一份：
+       /etc/dnf/vars/releasever
+      实测：卸掉 fedora-release 之后光靠 os-release 不够，$releasever
+      会保持字面量 `$releasever`，metalink 直接 404。
+      而装了 Fedora 官方的 generic-release 就有了 system-release(45)，
+      实测 $releasever 正常解析成 45。两条路都要，见 0030。
+  -->
+  <preferences>
+    <version>0.1.0</version>
+    <packagemanager>dnf5</packagemanager>
+    <locale>en_US</locale>
+    <keytable>us</keytable>
+    <timezone>Asia/Shanghai</timezone>
+    <release-version>45</release-version>
+
+    <!--
+      ★★★ 下面这两个属性是白拿的 30%，Fedora 官方容器描述两个都开（见
+          forge.fedoraproject.org/releng/kiwi-descriptions 的
+          teams/cloud/container.xml:39-40），而 ReiNAS 一个都没开 ——
+          那就是它 493 MB 里一大堆 man/info/doc 的来源。
+
+      excludedocs = dnf5 加 tsflags=nodocs —— 文档根本不装，不是装了再删。
+      实现：kiwi/system/prepare.py:145 → repository_options 'exclude_docs'
+            kiwi/repository/dnf5.py:334 → runtime_dnf_config["main"]["tsflags"]
+
+      locale-filtering = rpm 的 _install_langs 只留下面 <locale> 列的
+                        那几个。⚠️ 它会自动带上 POSIX / C / C.UTF-8。
+                        代价：各包只装 <locale> 里那几种语言的 .mo。
+                        实测 glibc-all-langpacks 装好是 227 MiB，
+                        而 glibc-langpack-zh 只有 14.9 MiB。
+    -->
+    <rpm-excludedocs>true</rpm-excludedocs>
+    <rpm-locale-filtering>true</rpm-locale-filtering>
+  </preferences>
+
+
+  <!--
+    ============================ 磁盘布局 ============================
+
+    btrfs + 子卷：子卷是快照/回滚的前提。
+    bootpartition=true：/boot 单独 ext4，避开 btrfs 早期引导的复杂度。
+    efipartsize=512：够放 shim + grub + 多份内核。
+    oem-resize=true：首启把最后一个分区撑满整盘 —— DD 到不同容量磁盘的关键。
+
+    ⚠️ 三个风味共用这一份布局。桌面版将来如果要更大的根，在
+       <preferences profiles="Desktop"> 里另写一份覆盖。
+  -->
+  <preferences profiles="Core,Generic,Server,Desktop" arch="x86_64">
+    <type image="oem"
+          filesystem="btrfs"
+          btrfs_root_is_subvolume="true"
+          btrfs_set_default_volume="false"
+          fsmountoptions="compress=zstd:1,noatime"
+          kernelcmdline="quiet console=tty0 console=ttyS0,115200n8"
+          devicepersistency="by-uuid"
+          bootpartition="true"
+          bootpartsize="1024"
+          bootfilesystem="ext4"
+          efipartsize="512"
+          firmware="uefi"
+          rootfs_label="YOJIGEN_OS"
+          volid="YOJIGEN_OS"
+          installiso="true"
+          installstick="true">
+      <bootloader name="grub2" bls="true" console="console" timeout="5"/>
+      <oemconfig>
+        <oem-resize>true</oem-resize>
+        <oem-swap>false</oem-swap>
+      </oemconfig>
+      <size unit="G">8</size>
+      <systemdisk name="yojigenos">
+        <volume name="@root=root"/>
+        <volume name="home" parent="/"/>
+        <volume name="var" parent="/"/>
+        <volume name="srv" parent="/"/>
+      </systemdisk>
+    </type>
+  </preferences>
+
+  <preferences profiles="Core,Generic,Server,Desktop" arch="aarch64">
+    <type image="oem"
+          filesystem="btrfs"
+          btrfs_root_is_subvolume="true"
+          btrfs_set_default_volume="false"
+          fsmountoptions="compress=zstd:1,noatime"
+          kernelcmdline="quiet console=ttyAMA0,115200n8"
+          devicepersistency="by-uuid"
+          bootpartition="true"
+          bootpartsize="1024"
+          bootfilesystem="ext4"
+          efipartsize="512"
+          firmware="uefi"
+          rootfs_label="YOJIGEN_OS"
+          volid="YOJIGEN_OS"
+          installiso="true">
+      <bootloader name="grub2" bls="true" console="serial" timeout="5"/>
+      <oemconfig>
+        <oem-resize>true</oem-resize>
+        <oem-swap>false</oem-swap>
+      </oemconfig>
+      <size unit="G">8</size>
+      <systemdisk name="yojigenos">
+        <volume name="@root=root"/>
+        <volume name="home" parent="/"/>
+        <volume name="var" parent="/"/>
+        <volume name="srv" parent="/"/>
+      </systemdisk>
+    </type>
+  </preferences>
+
+  <!--
+    ============================ 风味定义 ============================
+
+    链路是单向的：core ← generic ← server ← desktop
+  -->
+  <profiles>
+    <profile name="Core" description="用户态骨架：两格共享，无内核无引导"/>
+
+    <profile name="Generic" description="基线：最低限度但能运行在任何设备上">
+      <requires profile="Core"/>
+    </profile>
+
+    <profile name="Server" description="服务器：generic + 运维工具">
+      <requires profile="Generic"/>
+    </profile>
+
+    <profile name="Desktop" description="桌面：server + 图形 + 中文输入法">
+      <requires profile="Server"/>
+    </profile>
+  </profiles>
+
+  <!--
+    ============================ 仓库 ============================
+
+    只有 Fedora 官方的两个 metalink。**没有自建仓库** ——
+    这一版的交付面不产出任何自己的 RPM，身份由 generic-release 提供，
+    品牌由 root/ overlay 覆盖。见 0030。
+
+    ⚠️ 用 metalink 而不是固定 baseurl：落到哪台镜像由 Fedora 的
+       metalink 服务决定，比钉一台更不容易因为某台同步滞后而失败。
+  -->
+  <repository type="rpm-md" alias="fedora" sourcetype="metalink">
+    <source path="https://mirrors.fedoraproject.org/metalink?repo=fedora-$releasever&amp;arch=$basearch"/>
+  </repository>
+  <repository type="rpm-md" alias="updates" sourcetype="metalink">
+    <source path="https://mirrors.fedoraproject.org/metalink?repo=updates-released-f$releasever&amp;arch=$basearch"/>
+  </repository>
+
+  <!--
+    ============================ 引导阶段 ============================
+
+    bootstrap 只放 filesystem，一个都不多加。
+    rpm 维护者 pmatilai 在 rpm#3691 的结论：这个早期集合极其脆弱，
+    加包会破坏 rpm 本来能算出的依赖顺序。
+    （Fedora 官方描述、ReiNAS 的实测都停在这一条上。）
+
+    ⚠️ 但有一个例外要注意：RPM 的 %pre scriptlet 用 /bin/sh 执行，
+       而 Fedora 的 sh 由 bash 提供。历史上缺 bash 时 crypto-policies
+       这类带 %pre 的包会以 exit 127 失败。
+       当前配置走官方单包写法，这个问题由 rpm 的拓扑排序兜住。
+  -->
+  <packages type="bootstrap">
+    <package name="filesystem"/>
+  </packages>
+
+  <!--
+    ============================ 用户态骨架（Core） ============================
+
+    ★ 这一段是「两格共享」的部分：容器版和可启动版都要。
+      它是 0007 想要的那个抽象（"同一套用户态，两种交付形式"），
+      而 kiwi 的 profile 机制正好能表达。
+
+    判据：缺了它，`docker run` 进不去 shell，或者开不了机。
+
+    ⚠️ 不装 fedora-release，装 generic-release：
+       实测 generic-release 提供 system-release(45)，$releasever 正常；
+       而且它和 fedora-release-* 冲突，dnf 会自己替换（用 dnf 的 allowerasing 选项）。
+       品牌由 root/ overlay 覆盖 os-release。（见 0030）
+  -->
+  <packages type="image" patternType="onlyRequired" profiles="Core">
+    <!--
+      ⚠️ patternType="onlyRequired" 是全篇最关键的属性，不要删。
+      默认值 plusRecommended 会把每个包的推荐依赖也装进来，
+      实测会把 qemu / gstreamer / pipewire 这类东西拖进来，
+      包数从 ~400 涨到 ~720。
+    -->
+
+    <!-- ── 身份 ───────────────────────────────────────────────── -->
+    <!--
+      Fedora 官方的中立身份包，提供 system-release(45)。
+      它和 fedora-release-* 冲突，所以 dnf 会用 allowerasing 选项替换掉后者。
+      os-release / issue 由 kiwi/root/ overlay 覆盖成 Yojigen OS。
+    -->
+    <package name="generic-release"/>
+
+    <!-- ── 仓库与验签 ─────────────────────────────────────────── -->
+    <!--
+      ★ 这四个是「装了系统但装不了软件」的经典组合，缺一个都不行：
+
+        fedora-repos      → /usr/share/dnf5/repos.d/ 里的 fedora / updates 定义
+        fedora-gpg-keys   → repo 里写 gpgcheck=1，没有公钥就是验签失败
+        ca-certificates   → https 仓库要有 CA
+        dnf5             → 客户端本身
+
+      实测漏 fedora-gpg-keys 的表现：包能下载、验签失败，报
+        cannot open file: (2) - No such file or directory
+        [/usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-x86_64]
+      而 dnf repolist 能列出仓库 —— 所以「列得出来」不等于「能用」。
+      验收必须真装一个包，见 docs/验证/验收清单.md。
+    -->
+    <package name="fedora-repos"/>
+    <package name="fedora-gpg-keys"/>
+    <package name="ca-certificates"/>
+    <package name="dnf5"/>
+
+    <!-- ── C 库与 shell ───────────────────────────────────────── -->
+    <package name="glibc"/>
+    <!--
+      只留英文 locale。中文只在 Server / Desktop 里加（见下面那两段）。
+      ⚠️ 绝不要装 glibc-all-langpacks —— 实测装好 227 MiB。
+         需要中文时加 glibc-langpack-zh（14.9 MiB），不要回头动 all-langpacks。
+    -->
+    <package name="glibc-langpack-en"/>
+    <package name="bash"/>
+    <package name="coreutils"/>
+    <package name="sed"/>
+    <package name="grep"/>
+    <package name="gawk"/>
+    <package name="findutils"/>
+    <package name="diffutils"/>
+
+    <!-- ── 归档 ──────────────────────────────────────────────── -->
+    <package name="tar"/>
+    <package name="gzip"/>
+    <package name="xz"/>
+    <package name="zstd"/>
+
+    <!-- ── 包管理器的底层 ────────────────────────────────────── -->
+    <package name="rpm"/>
+    <package name="shadow-utils"/>
+    <package name="crypto-policies"/>
+
+    <!-- ── PID 1 与它要的工具 ────────────────────────────────── -->
+    <package name="systemd"/>
+    <!--
+      systemd-standalone-sysusers：systemd 的 sysusers 被拆出来了。
+      Fedora 官方容器描述里显式列了它（container.xml:148）。
+      缺它 = 装包时创建系统用户那一步没有实现。
+    -->
+    <package name="systemd-standalone-sysusers"/>
+    <package name="util-linux-core"/>
+    <package name="kbd"/>
+    <package name="procps-ng"/>
+    <package name="psmisc"/>
+
+    <!-- ── 权限 ──────────────────────────────────────────────── -->
+    <package name="sudo"/>
+    <package name="pam"/>
+
+    <!-- ── 排障的最低配 ──────────────────────────────────────── -->
+    <!--
+      vi：出问题时没有编辑器只能靠 cat/sed 改配置，得不偿失。
+      vim-minimal 装好 1.8 MiB，而完整 vim 是 33 MiB（实测我们旧的
+      minimal rootfs 里 usr/share/vim 就占 33 MiB）—— 这是白拿的 31 MiB。
+    -->
+    <package name="vim-minimal"/>
+  </packages>
+
+  <!--
+    ============================ 通用层（Generic） ============================
+
+    ★★★ 这一段是「能运行在任何设备上」的全部代价。
+        实测装好约 650 MiB，其中：
+          内核模块  224 MiB（core 47 + modules 73 + extra 2.6 + core 的 vmlinuz/initramfs）
+          固件      250 MiB（linux-firmware 的 14 个子包，含 nvidia 101 MiB）
+          其余      约 175 MiB
+
+    判据：缺了它，DD 到某台真实机器上起不来，或者起得来但认不出硬件。
+
+    ⚠️ 如果你要的是「只跑在虚拟机/服务器上」，可以把 kernel-modules 和
+       linux-firmware 换成更小的子集，省 300+ MiB。但那就不是 generic 了 ——
+       那是一个新的风味，别改这个。
+  -->
+  <packages type="image" patternType="onlyRequired" profiles="Generic">
+    <!-- ── 内核：全部驱动 ─────────────────────────────────────── -->
+    <!--
+      四个包的分工（实测 rpm -qlp 看过）：
+        kernel-core           vmlinuz 19 MB + initramfs + System.map
+        kernel-modules-core   2260 个 .ko：virtio / nvme / sata / usb /
+                              dm-* / md / nfs / 9p / erofs / fuse …
+        kernel-modules        2492 个 .ko：media / infiniband / fpga /
+                              mmc / bluetooth / xfs …
+        kernel-modules-extra  剩下的冷门硬件
+
+      ★ btrfs 是【内建】的，不是模块：
+          CONFIG_BTRFS_FS=y      ← 所以挂 btrfs 根不需要任何模块
+          CONFIG_EXT4_FS=y
+          CONFIG_XFS_FS=m        ← xfs 要模块，在 kernel-modules 里
+        这是 Fedora 的默认根文件系统，它就是设计成能直接启动的。
+    -->
+    <package name="kernel-core"/>
+    <package name="kernel-modules-core"/>
+    <package name="kernel-modules"/>
+    <package name="kernel-modules-extra"/>
+
+    <!-- ── 固件与微码：认得出硬件 ─────────────────────────────── -->
+    <!--
+      ★ linux-firmware 是个【元包】，装好 33 MiB 是看错的位置 ——
+        它 requires 14 个子包，实测合计 250 MiB：
+
+          nvidia-gpu-firmware     101.0 MiB   ← 单这一个占 40%
+          atheros-firmware         47.1 MiB
+          mt7xxx-firmware          31.6 MiB
+          amd-gpu-firmware         28.0 MiB
+          intel-gpu-firmware       12.1 MiB
+          brcmfmac-firmware         9.5 MiB
+          realtek-firmware          6.9 MiB
+          tiwilink-firmware         4.6 MiB
+          intel-audio-firmware      3.6 MiB
+          cirrus-audio-firmware     2.9 MiB
+          nxpwireless-firmware      1.5 MiB
+          qcom-wwan-firmware        0.7 MiB
+          amd-ucode-firmware        0.7 MiB
+          linux-firmware-whence     0.5 MiB
+
+        要「任何设备」就得全要。这是 generic 最贵也最不该省的一块：
+        没有 nvidia 固件，带 N 卡的机器开机就是黑屏；没有 atheros，
+        无线网卡不认。
+
+      microcode_ctl：CPU 微码（16.3 MiB）。没有它，有 CPU 勘误的机器
+      只能带着已知的稳定性问题跑。
+    -->
+    <package name="linux-firmware"/>
+    <!--
+      microcode_ctl 只在 x86_64 存在 —— 实测 aarch64 的 Everything 索引里
+      没有这个包。写死不带 arch 会让 aarch64 构建直接报「包不存在」。
+      （这就是包名静态检查能提前拦住的那一类，见 scripts/check-kiwi.py）
+    -->
+    <package name="microcode_ctl" arch="x86_64"/>
+
+    <!-- ── 引导：BIOS + UEFI 两套 ─────────────────────────────── -->
+    <!--
+      按架构分两套。x86_64 走 shim-x64 + grub2-efi-x64，aarch64 走
+      shim-aa64 + grub2-efi-aa64。
+
+      ★ x86_64 必须同时装 grub2-pc（BIOS 引导）。只装 efi-x64 会报
+          KiwiBootLoaderGrubDataError: grub path i386-pc not found
+        而很多老服务器/云主机只支持 BIOS 引导。
+    -->
+    <package name="shim-x64" arch="x86_64"/>
+    <package name="grub2-efi-x64" arch="x86_64"/>
+    <package name="grub2-efi-x64-modules" arch="x86_64"/>
+    <package name="grub2-pc" arch="x86_64"/>
+    <package name="grub2-pc-modules" arch="x86_64"/>
+
+    <package name="shim-aa64" arch="aarch64"/>
+    <package name="grub2-efi-aa64" arch="aarch64"/>
+    <package name="grub2-efi-aa64-modules" arch="aarch64"/>
+
+    <package name="grub2-tools"/>
+    <package name="grub2-tools-minimal"/>
+    <package name="efibootmgr"/>
+
+    <!-- ── initramfs：kiwi 的 oem 运行时 ──────────────────────── -->
+    <!--
+      ⚠️ dracut-network 不是可选的：kiwi 生成 install ISO 的 initramfs 时
+         用 kiwi-dump 模块，而 kiwi-dump 依赖 network：
+           Module 'kiwi-dump' depends on module 'network', which can't be installed
+         缺了它 .raw 能出，但 .install.iso 会失败。
+
+      dracut-kiwi-oem-repart：首启扩盘（oem-resize=true 触发它）
+      dracut-kiwi-oem-dump：  install ISO 部署 raw 到目标盘
+      dracut-kiwi-lib：       上面两个的公共函数
+    -->
+    <package name="dracut"/>
+    <package name="dracut-config-generic"/>
+    <package name="dracut-network"/>
+    <package name="dracut-kiwi-oem-repart"/>
+    <package name="dracut-kiwi-oem-dump"/>
+    <package name="dracut-kiwi-lib"/>
+
+    <!-- ── 存储：认得出任何盘 ─────────────────────────────────── -->
+    <!--
+      判据是「DD 到一台陌生机器上，能不能把它上面的盘用起来」：
+        btrfs-progs  根文件系统本身
+        e2fsprogs    /boot 是 ext4；而且很多数据盘是 ext4
+        dosfstools   ESP 是 vfat
+        xfsprogs     xfs（内核那边是模块，用户态工具在这里）
+        lvm2         LVM
+        mdadm        软 RAID
+        cryptsetup   LUKS 加密盘（dm-crypt 在 kernel-modules-core 里）
+        parted/gdisk 分区表操作
+        util-linux   完整版（findmnt/lsblk/blkid/sfdisk…；core 版只有最少的）
+    -->
+    <package name="btrfs-progs"/>
+    <package name="e2fsprogs"/>
+    <package name="dosfstools"/>
+    <package name="xfsprogs"/>
+    <package name="lvm2"/>
+    <package name="mdadm"/>
+    <package name="cryptsetup"/>
+    <package name="parted"/>
+    <package name="gdisk"/>
+    <package name="util-linux"/>
+
+    <!-- ── 网络：插上网线就能通 ───────────────────────────────── -->
+    <!--
+      NetworkManager 而不是 systemd-networkd：NetworkManager 会自己管
+      以太网、无线、DHCP，不需要写任何配置文件。systemd-networkd 要人写。
+      而 generic 的定义是「装完就能用」，所以选前者。
+
+      dhcp-client：NetworkManager 用它做 DHCP 后端。
+      wpa_supplicant：无线（wifi 的认证）。
+      ethtool：网卡速率/双工/丢包（diagnose 网卡慢的唯一工具）。
+    -->
+    <package name="NetworkManager"/>
+    <package name="dhcp-client"/>
+    <package name="iproute"/>
+    <package name="iputils"/>
+    <package name="wpa_supplicant"/>
+    <package name="ethtool"/>
+
+    <!-- ── 远程登录 ──────────────────────────────────────────── -->
+    <package name="openssh-server"/>
+
+    <!-- ── 安全 ──────────────────────────────────────────────── -->
+    <!--
+      SELinux 保持 enforcing。policy 装好 18.9 MiB —— 这是「成年礼」的价格，
+      但关掉它只会让问题在下一台机器上才暴露（0004 之外的教训）。
+
+      ⚠️ 不装 policycoreutils-python-utils：那是 semanage 那批工具，
+         运维才用，归 Server。
+    -->
+    <package name="selinux-policy-targeted"/>
+    <package name="policycoreutils"/>
+  </packages>
+
+  <!--
+    ============================ 服务器层（Server） ============================
+
+    判据：一台要长期在线、要能查问题的机器。
+
+    ★ 中文优先在这一层落地，而且只在「有输出给看」的部分：
+      locale 数据 + 中文 man。**不装字体、不装输入法** ——
+      服务器没有图形界面，那 85 MiB 装了也画不出来。
+  -->
+  <packages type="image" patternType="onlyRequired" profiles="Server">
+    <!-- ── 中文（服务器版的最小配置）──────────────────────────── -->
+    <!--
+      ★ 中文优先在这一层的定义（0030 定的）：
+        有中文 locale，有中文 man，
+        但**不装 CJK 字体、不装输入法**——没有图形界面，画不出来。
+
+      ⚠️ 绝不列 langpacks-zh_CN —— 它是个元包，实测 requires
+         langpacks-fonts-zh_CN → google-noto-sans-mono-cjk-vf-fonts (30 MiB)
+                              → google-noto-serif-cjk-vf-fonts (55 MiB)
+         在服务器上白扔 85 MiB。
+         要中文 locale 就只列 glibc-langpack-zh（14.9 MiB）。
+    -->
+    <package name="glibc-langpack-zh"/>
+    <package name="man-pages-zh-CN"/>
+
+    <!-- ── 真装一个包要用的工具 ───────────────────────────────── -->
+    <package name="dnf5-plugins"/>
+
+    <!-- ── 默认要用的时区和时间 ───────────────────────────────── -->
+    <package name="tzdata"/>
+
+    <!-- ── 运维四件套 ────────────────────────────────────────── -->
+    <!--
+      这四个是「一台服务器该有的诊断能力」：
+        ethtool       已在 Generic（网卡）
+        parted        已在 Generic（分区）
+        smartmontools 磁盘健康 —— 最怕的不是"坏了"，是"坏了才知道"
+        mdadm         已在 Generic（软 RAID）
+      smartmontools 是这里新加的。
+    -->
+    <package name="smartmontools"/>
+    <package name="nvme-cli"/>
+    <package name="pciutils"/>
+    <package name="usbutils"/>
+
+    <!-- ── 网络排障 ──────────────────────────────────────────── -->
+    <package name="tcpdump"/>
+    <package name="traceroute"/>
+    <package name="bind-utils"/>
+
+    <!-- ── 防火墙 ────────────────────────────────────────────── -->
+    <package name="nftables"/>
+
+    <!-- ── 服务与日志 ────────────────────────────────────────── -->
+    <package name="cronie"/>
+    <package name="logrotate"/>
+    <package name="chrony"/>
+    <package name="dbus"/>
+
+    <!-- ── 文件与文本 ────────────────────────────────────────── -->
+    <package name="acl"/>
+    <package name="attr"/>
+    <package name="tree"/>
+    <package name="whois"/>
+    <package name="dos2unix"/>
+    <package name="ed"/>
+
+    <!-- ── 脚本性格的运维工具 ─────────────────────────────────── -->
+    <!--
+      ★ 这几个原来是 minimal 里的，现在归 server。
+        它们都通不过「缺了它，能不能开机/挂盘/SSH」那条判据 ——
+        它们是「常用」，那是 server 的理由。
+    -->
+    <package name="tmux"/>
+    <package name="rsync"/>
+    <package name="less"/>
+
+    <!--
+      perl：Fedora 的 core 组成员。大量运维脚本（含 dnf 的一部分）依赖它。
+      gettext：NLS 的运行时（msgfmt / libintl）—— 中文优先的前提。
+    -->
+    <package name="perl"/>
+    <package name="gettext"/>
+  </packages>
+
+  <!--
+    ============================ 桌面层（Desktop） ============================
+
+    判据：一个中国人打开就能用、能看到中文、能打中文的桌面。
+
+    ★ 中文优先在这一层才「完整体现」：字体 + 输入法 + locale。
+
+    ⚠️ 这一层目前【未验证】—— 图形栈的包清单一次构建就能试出来，
+       但中文渲染、输入法集成这些要人眼验收。
+       所以这一段先写成最小可启动的桌面，不追求开箱即用度。
+  -->
+  <packages type="image" patternType="plusRecommended" profiles="Desktop">
+    <!--
+      ⚠️ 桌面这一段用 plusRecommended（不是 onlyRequired）：
+         图形栈的推荐依赖是真的需要的（字体、图标、主题、GSettings schema）。
+         只在这一段放宽，Core / Generic / Server 仍然是 onlyRequired。
+    -->
+
+    <!-- ── 图形栈 ────────────────────────────────────────────── -->
+    <!--
+      用 comps 组而不是包名列表：Fedora 官方就是这么装桌面的
+      （见 kiwi-descriptions 的 components/desktops/gnome.xml）。
+      组定义来自仓库的 comps，会随 Fedora 一起更新。
+
+      ⚠️ workstation-product-environment 是环境组，它会把
+         gnome-shell / gdm / gnome-session / nautilus 那一整套带进来。
+    -->
+    <namedCollection name="workstation-product-environment"/>
+
+    <!-- ── 中文输入法 ────────────────────────────────────────── -->
+    <!--
+      ★ 选 fcitx5 不选 ibus，理由是实测的体积：
+          fcitx5 + fcitx5-chinese-addons + fcitx5-configtool    8.0 MiB
+          ibus + ibus-libpinyin + ibus-table-chinese          152.7 MiB
+        ibus 一个就 149.9 MiB（它带一堆引擎和 GTK/Qt 模块）。
+
+      而 fcitx5 在中文输入的经验也更好（拼音、云拼音、双拼都在 addons 里）。
+    -->
+    <package name="fcitx5"/>
+    <package name="fcitx5-chinese-addons"/>
+    <package name="fcitx5-configtool"/>
+    <package name="fcitx5-gtk"/>
+    <package name="fcitx5-qt"/>
+
+    <!-- ── 中文字体 ──────────────────────────────────────────── -->
+    <!--
+      ★ 用可变字体（VF）不用静态字体，实测差 3.5 倍：
+          google-noto-sans-mono-cjk-vf-fonts   30.4 MiB
+          google-noto-serif-cjk-vf-fonts       54.8 MiB
+                                            ───────────
+                                             85.3 MiB
+        而静态版：
+          google-noto-sans-cjk-fonts          124.6 MiB
+          google-noto-serif-cjk-fonts         174.2 MiB
+                                            ───────────
+                                            298.8 MiB
+
+      wqy-microhei：5.4 MiB 的保底 —— 万一 Noto 渲染有问题，
+      有它至少不是方块。
+    -->
+    <package name="google-noto-sans-mono-cjk-vf-fonts"/>
+    <package name="google-noto-serif-cjk-vf-fonts"/>
+    <package name="wqy-microhei-fonts"/>
+  </packages>
+
+  <!--
+    ============================ install ISO 专用 ============================
+
+    type="iso" 的包只进 .install.iso 的构建环境，不进磁盘镜像。
+
+    ⚠️ 这一段最容易整段忘掉。grub2-efi-*-cdboot 提供 El Torito 的 EFI
+       引导镜像（cdboot.img），缺了 ISO 的 UEFI 根本起不来。
+       aarch64 的 ISO 引导由 grub2-efi-aa64-modules 里的 cdboot 提供，
+       不在单独包里，所以这里只有 x86_64 的两个。
+  -->
+  <packages type="iso" patternType="onlyRequired">
+    <package name="grub2-efi-x64-cdboot" arch="x86_64"/>
+    <package name="grub2-efi-ia32-cdboot" arch="x86_64"/>
+  </packages>
+
+  <!--
+    ============================ 不要的包 ============================
+
+    ⚠️ type="uninstall" 走的是包管理器卸载，【会连同依赖链一起清掉】。
+       所以「装 A，卸 B」时如果 A 依赖 B，A 也留不下来。
+
+    实测教训（ReiNAS 那边记过）：曾经列了 NetworkManager-bluetooth，
+    而 bluez 在 uninstall 段 → 那个包从来没进过镜像，锁文件里少一个
+    但没人发现。
+
+    ⚠️ type="delete" 里的 <file> 是【死配置】：kiwi 只从 type="image"
+       和 build type 的段里读 <file>（xml_state.py:763 get_system_files），
+       delete 段只被 get_to_become_deleted_packages 消费，而那个函数
+       只取包名。所以文件删除要靠 root/ overlay 或 config.sh。
+  -->
+  <packages type="uninstall">
+    <!-- 服务器/桌面都用不到的东西 -->
+    <package name="iwl*"/>
+    <package name="ipw*"/>
+    <package name="plymouth-theme-*"/>
+    <!--
+      ⚠️ 这里【不列】 wpa_supplicant / bluez / NetworkManager-wifi：
+         generic 要支持无线，所以 wpa_supplicant 必须留。
+         bluez 也不列 —— 将来桌面版要蓝牙。
+    -->
+  </packages>
+
+</image>

@@ -7,3 +7,11 @@
 # Python
 __pycache__/
 *.pyc
+
+# kiwi 的构建产物
+/out/
+*.raw
+*.raw.xz
+*.install.iso
+*.sha256
+kiwi-build.log

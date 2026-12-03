@@ -30,6 +30,16 @@ jobs:
       - name: 跑仓库级的测试
         run: python3 -m unittest discover -s tests -v 2>&1 | tail -20
 
+      # kiwi 描述是【新增的第二个交付路径】，它有自己的四类静态错误
+      # （注释里的连续减号 / 未转义的 & / locale 带后缀 / 包名在某个架构上
+      # 不存在）。这些都要等构建跑到十几分钟后才暴露，所以单独一道门。
+      #
+      # ⚠️ 这里【不加 --online】：那条要拉两种架构的 primary 元数据
+      #    （合计约 380 MiB），挂 push 太重。在线校验放在手动构建的
+      #    composite action 里（构建本来就有网络和十几分钟）。
+      - name: 校验 kiwi 描述
+        run: python3 scripts/check-kiwi.py kiwi/yojigen.kiwi
+
       # ★ 上面那两个 `tail` 会把 unittest 的退出码吃掉 —— 和 packages 那边
       #   repo.sh 里记着的「管道把 mkndx 的退出码吃掉」是同一个坑。
       #   所以这里【再判一次】，不要管道，让退出码自己说话。
@@ -37,3 +47,4 @@ jobs:
         run: |
           python3 -m unittest discover -s pantsu/tests
           python3 -m unittest discover -s tests
+          python3 scripts/check-kiwi.py kiwi/yojigen.kiwi
