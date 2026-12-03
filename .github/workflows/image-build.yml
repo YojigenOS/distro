@@ -66,21 +66,33 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
+          # ⚠️ archive: false 时【只能传一个文件】。实测（2026-12-03 第五次
+          #    构建）：镜像和压缩都成了，败在
+          #      error: When 'archive' is set to false, only a single file
+          #             can be uploaded. Found 2 files to upload.
+          #    所以校验和单独一个 artifact，不跟镜像混在一起。
+          #    另外不列 out/*.raw —— 压缩之后它就没了，列着也没用。
           name: yojigenos-${{ inputs.profile }}-raw-${{ inputs.arch }}
-          path: |
-            out/*.raw
-            out/*.raw.xz
-            out/*.raw.xz.sha256
+          path: out/*.raw.xz
           archive: false
           retention-days: 14
+
+      - name: 上传校验和
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          # 校验和很小，打包成 zip 传 —— 这样就能一次放多个文件
+          # （archive 默认 true）。
+          name: yojigenos-${{ inputs.profile }}-sha256-${{ inputs.arch }}
+          path: out/*.sha256
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: 上传装机 ISO
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: yojigenos-${{ inputs.profile }}-install-iso-${{ inputs.arch }}
-          path: |
-            out/*.install.iso
-            out/*.install.iso.sha256
+          path: out/*.install.iso
           archive: false
           retention-days: 14
