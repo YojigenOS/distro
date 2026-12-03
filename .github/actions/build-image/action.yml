@@ -187,8 +187,14 @@ runs:
         # -T0 用所有核心：xz 单线程 8G 要十几分钟，多线程 2-3 分钟。
         # -6 是默认档，实测和 -9 差不到 1% 但快好几倍。
         echo "  压缩 $(basename "$raw")"
-        sudo chmod a+r "$raw"
-        xz -T0 -6 -f "$raw"
+
+        # ★ raw 是 root 建的（kiwi 在 chroot 里跑），普通用户读得了但
+        #   xz 写输出时要 chgrp，非 root 会失败：
+        #     xz: out/....raw.xz: Cannot set the file group: Operation not permitted
+        #   实测（2026-12-03 第四次构建，run 47043790166）—— 镜像已经建好
+        #   了，就败在这一步。所以压缩也用 sudo。
+        sudo xz -T0 -6 -f "$raw"
+        sudo chown "$(id -u):$(id -g)" out/*.raw.xz 2>/dev/null || true
 
         cd out
         for f in *.raw.xz *.install.iso; do
