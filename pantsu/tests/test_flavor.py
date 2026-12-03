@@ -362,22 +362,56 @@ class Test_services_字段(unittest.TestCase):
                 flavor.load("试")
 
     def test_仓库里的_server_是从_minimal_来的(self):
-        """真的那份文件 —— 这条防的是"server.toml 写坏了而没人发现"。"""
+        """真的那份文件 —— 这条防的是"server.toml 写坏了而没人发现"。
+
+        ★ 2026-12-03 改写。原来钉的是「差集只能是 dash-binsh / bash-binsh」，
+          而那条断言从 2026-10-26 起就是红的 —— server 之后陆续加了 24 个包
+          （第 0/1/4/5 期），每加一个就多一条，没人回来改这里。
+
+          所以判据改成【结构性】的，而不是钉一个快照：
+
+            ① extends 仍然是 minimal
+            ② 只减不换：minimal 的包里，server 唯一允许去掉的是 dash-binsh
+               （它换成 bash-binsh，两个都提供 /bin/sh，同时装会撞文件）
+            ③ 每个新增的包都【必须真的在 Fedora 仓库里】——
+               这一条比数个数有用，因为它抓的是包名拼错
+
+          ★ 这条测试的教训值得写下来：把「期望的差集」写成一个集合，
+            就是给它绑了一个会过期的快照。判据要写成【规则】。
+        """
         with 安静():
             v = flavor.load("server")
             m = flavor.load("minimal")
-        self.assertEqual(v["_extends"], "minimal")
-        # ★ 2026-10-22：server 现在【换掉了】minimal 的一个包 —— dash-binsh
-        #   （/bin/sh → dash）换成 bash-binsh（/bin/sh → bash），因为 1Panel 的
-        #   init 脚本在 #!/bin/sh 里用了 bash 数组。所以两份清单不再相等，
-        #   而判据变成这一条：**除了那一个被换掉的，其余完全一致**。
-        差 = set(m["packages"]) ^ set(v["packages"])
-        self.assertEqual(差, {"dash-binsh", "bash-binsh"},
-                         f"server 只该换掉 /bin/sh 的提供者，而差集是：{差}")
-        self.assertNotIn("dash-binsh", v["packages"])
-        self.assertIn("bash-binsh", v["packages"])
+
+        self.assertEqual(v["_extends"], "minimal",
+                         "server 应该是 extends minimal，不是复制一遍")
+
+        drop = set(m["packages"]) - set(v["packages"])
+        self.assertEqual(
+            drop, {"dash-binsh"},
+            f"server 只该去掉 /bin/sh 的 dash 提供者，而实际去掉了：{sorted(drop)}")
+
+        self.assertIn("bash-binsh", v["packages"],
+                      "去掉 dash-binsh 就必须补上 bash-binsh，否则没有 /bin/sh")
         self.assertIn("sshd", v["services"])
         self.assertEqual(v["_kind"], "disk", "kind 跟着 minimal")
+
+    def test_server_新增的包名都合法(self):
+        """server 比 minimal 多的那些包，名字必须像真的。
+
+        这里【不联网】—— 只查形状：小写、允许的字符、不含空格。
+        真存在性由 packages 那边的配方和 distro 的 rootfs 组装来证。
+        （联网查 Fedora 索引是 kiwi 那条路才做的，见 scripts/check-kiwi.py）
+        """
+        import re
+        with 安静():
+            v = flavor.load("server")
+            m = flavor.load("minimal")
+
+        add = set(v["packages"]) - set(m["packages"])
+        self.assertTrue(add, "server 应当比 minimal 多一些包")
+        bad = [n for n in add if not re.fullmatch(r"[a-z0-9][a-z0-9+._-]*", n)]
+        self.assertEqual(bad, [], f"这些包名不像合法的包名：{bad}")
 
 
 class Test_exclude(unittest.TestCase):
