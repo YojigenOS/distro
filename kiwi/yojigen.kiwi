@@ -241,9 +241,32 @@
     <!-- ── 身份 ───────────────────────────────────────────────── -->
     <!--
       Fedora 官方的中立身份包，提供 system-release(45)。
-      它和 fedora-release-* 冲突，所以 dnf 会用 allowerasing 选项替换掉后者。
       os-release / issue 由 kiwi/root/ overlay 覆盖成 Yojigen OS。
+
+      ★★★ 下面那行 <ignore> 是必须的，实测踩过（2026-12-03 第一次构建）：
+
+        Problem: problem with installed package
+          - installed package fedora-release-identity-basic-45-14.noarch
+            conflicts with fedora-release-identity provided by
+            generic-release-45-0.4.noarch from fedora
+          - conflicting requests
+
+      原因：fedora-repos 需要 system-release(45)，而求解器有两个候选 ——
+      Fedora 自己的 fedora-release-identity-basic 和我们的 generic-release。
+      它先选了前者，然后 generic-release 一进事务就撞。
+
+      ⚠️ 不能靠 allowerasing 解决：kiwi 的 dnf5 后端不接受这个参数
+         （kiwi/package_manager/dnf5.py 的 process_install_requests 里，
+          custom_args 来自硬编码的 repository_options，描述文件传不进去）。
+         dnf5 报错时给的那行 报错里那个 allowerasing 提示是死路。
+
+      ignore 元素会被 kiwi 翻成 dnf 的 exclude 参数
+      （kiwi/system/prepare.py:678 → manager.request_package_exclusion）。
+
+      实测这条 exclude 不会挡住 generic-release 自己 —— 它只匹配
+      fedora-release-*，而 generic-release 的名字里没有那个前缀。
     -->
+    <ignore name="fedora-release-*"/>
     <package name="generic-release"/>
 
     <!-- ── 仓库与验签 ─────────────────────────────────────────── -->
