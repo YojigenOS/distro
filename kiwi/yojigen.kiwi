@@ -214,6 +214,45 @@
   -->
   <packages type="bootstrap">
     <package name="filesystem"/>
+
+    <!--
+      ★★★ 身份必须在 bootstrap 阶段就定下来，不能等到 image 阶段。
+      实测（2026-12-03 第二次构建，run 47037464429）：
+
+        Problem: installed package fedora-release-common-45-14.noarch
+                 conflicts with generic-release provided by
+                 generic-release-45-0.4.noarch from fedora
+
+      为什么：kiwi 会往 bootstrap 里【自动追加 dnf5】（它要在 chroot 里
+      装包），而 dnf5 的依赖链把 fedora-release 那一族拖进来 —— 在
+      root_dir 里复现过：
+
+        $ dnf5 installroot=/tmp/bs install filesystem dnf5
+        $ chroot /tmp/bs rpm -qa | grep release
+        fedora-release-identity-basic-45-14.noarch
+        fedora-release-common-45-14.noarch
+        fedora-release-45-14.noarch
+
+      而 image 阶段才发现冲突时，那三个包【已经在 root_dir 里了】，
+      光靠 image 段的 ignore 挡不住（它只影响这一次事务）。
+
+      所以这里两件事一起做：
+        ① bootstrap 段也 ignore fedora-release-*
+        ② 显式装 generic-release（让它来提供 system-release(45)，
+           fedora-repos 才不会去抓 Fedora 自己那套）
+
+      实测这一组能过（同样在容器里复现过）：
+        dnf5 exclude=fedora-release 那一族 install filesystem dnf5 generic-release
+        → rpm -qa | grep release 只剩 generic-release{,-common}
+
+      ⚠️ 这违反了「bootstrap 只放 filesystem」那条常规建议
+         （rpm#3691，ReiNAS 的 kiwi-pitfalls 也记了）。但那条建议针对的是
+         【依赖顺序脆弱】——加 glibc / bash / coreutils 那种会破坏拓扑排序的
+         包。generic-release 是纯数据包（只有 /usr/lib/os-release 那几个
+         文件，没有 %pre、没有依赖别的包），加它不会动排序。
+    -->
+    <ignore name="fedora-release-*"/>
+    <package name="generic-release"/>
   </packages>
 
   <!--
@@ -266,6 +305,7 @@
       实测这条 exclude 不会挡住 generic-release 自己 —— 它只匹配
       fedora-release-*，而 generic-release 的名字里没有那个前缀。
     -->
+    <!-- 和 bootstrap 段重复，是故意的：读的人一眼看到身份在这一层。 -->
     <ignore name="fedora-release-*"/>
     <package name="generic-release"/>
 
